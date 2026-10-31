@@ -88,7 +88,10 @@ var structInfos sync.Map // reflect.Type → *structInfo, or error
 // yaml tag's name, else the json tag's (Kubernetes types have only
 // those), else the field's name lowercased; "-" leaves a field out;
 // options are omitempty, flow and inline (a struct's fields, or a map's
-// pairs, as the parent's).
+// pairs, as the parent's). A struct tagged for encoding/json alone is read
+// by its rules too, as sigs.k8s.io/yaml reads it: an embedded struct
+// without a name in its tag is inlined, and a key two fields claim goes to
+// the shallower, then the tagged one, else to neither.
 func getStructInfo(t reflect.Type) (*structInfo, error) {
 	if v, ok := structInfos.Load(t); ok {
 		if err, ok := v.(error); ok {
@@ -97,7 +100,11 @@ func getStructInfo(t reflect.Type) (*structInfo, error) {
 		return v.(*structInfo), nil
 	}
 	info := &structInfo{byName: map[string]int{}}
-	err := info.add(t, nil, map[reflect.Type]bool{})
+	var fields []candidate
+	err := info.add(t, nil, map[reflect.Type]bool{}, &fields)
+	if err == nil {
+		err = info.resolve(t, fields)
+	}
 	if err != nil {
 		structInfos.Store(t, err)
 		return nil, err
@@ -106,12 +113,36 @@ func getStructInfo(t reflect.Type) (*structInfo, error) {
 	return info, nil
 }
 
-func (info *structInfo) add(t reflect.Type, prefix []int, seen map[reflect.Type]bool) error {
+// A field before keys are settled between the fields that claim them.
+type candidate struct {
+	fieldInfo
+	tagged bool // its key came from a tag
+	json   bool // declared in a struct read by encoding/json's rules
+}
+
+// tagStyle is "yaml" if any of t's fields has a yaml tag, else "json" if
+// any has a json tag, else "".
+func tagStyle(t reflect.Type) string {
+	style := ""
+	for i := 0; i < t.NumField(); i++ {
+		tag := t.Field(i).Tag
+		if _, ok := tag.Lookup("yaml"); ok {
+			return "yaml"
+		}
+		if _, ok := tag.Lookup("json"); ok {
+			style = "json"
+		}
+	}
+	return style
+}
+
+func (info *structInfo) add(t reflect.Type, prefix []int, seen map[reflect.Type]bool, out *[]candidate) error {
 	if seen[t] {
 		return fmt.Errorf("yaml: %v is inlined into itself", t)
 	}
 	seen[t] = true
 	defer delete(seen, t)
+	style := tagStyle(t)
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
 		if f.PkgPath != "" && !f.Anonymous {
@@ -125,7 +156,11 @@ func (info *structInfo) add(t reflect.Type, prefix []int, seen map[reflect.Type]
 			continue
 		}
 		name, opts, _ := strings.Cut(tag, ",")
-		field := fieldInfo{name: name, index: append(append([]int{}, prefix...), i)}
+		field := candidate{
+			fieldInfo: fieldInfo{name: name, index: append(append([]int{}, prefix...), i)},
+			tagged:    name != "",
+			json:      style == "json",
+		}
 		inline := false
 		for _, opt := range strings.Split(opts, ",") {
 			switch opt {
@@ -137,14 +172,25 @@ func (info *structInfo) add(t reflect.Type, prefix []int, seen map[reflect.Type]
 				inline = true
 			}
 		}
-		if inline {
-			ft := f.Type
-			if ft.Kind() == reflect.Pointer && ft.Elem().Kind() == reflect.Struct {
-				ft = ft.Elem()
+		ft := f.Type
+		if ft.Kind() == reflect.Pointer && ft.Elem().Kind() == reflect.Struct {
+			ft = ft.Elem()
+		}
+		if !inline && f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+			// encoding/json inlines an embedded struct that has no name
+			// in its tag. Follow it where the struct is tagged for JSON,
+			// or untagged and embeds a struct that is.
+			if style == "json" || style == "" && tagStyle(ft) == "json" {
+				if f.PkgPath != "" && f.Type.Kind() == reflect.Pointer {
+					continue // a pointer to an unexported struct: can't allocate it
+				}
+				inline = true
 			}
+		}
+		if inline {
 			switch {
 			case ft.Kind() == reflect.Struct:
-				if err := info.add(ft, field.index, seen); err != nil {
+				if err := info.add(ft, field.index, seen, out); err != nil {
 					return err
 				}
 			case ft.Kind() == reflect.Map && ft.Key().Kind() == reflect.String:
@@ -163,11 +209,47 @@ func (info *structInfo) add(t reflect.Type, prefix []int, seen map[reflect.Type]
 		if field.name == "" {
 			field.name = strings.ToLower(f.Name)
 		}
-		if _, dup := info.byName[field.name]; dup {
-			return fmt.Errorf("yaml: %v has two fields for the key %q", t, field.name)
+		*out = append(*out, field)
+	}
+	return nil
+}
+
+// resolve gives each key to one field, keeping the fields' order. Two
+// fields with one key are an error, as in go-yaml, unless both are read by
+// encoding/json's rules: then, as there, the shallower field takes it,
+// then the one whose tag names it, and if two are still level, neither.
+func (info *structInfo) resolve(t reflect.Type, fields []candidate) error {
+	claims := map[string][]int{}
+	for k, f := range fields {
+		claims[f.name] = append(claims[f.name], k)
+	}
+	for k, f := range fields {
+		ks := claims[f.name]
+		if len(ks) > 1 {
+			win := -1
+			for _, j := range ks {
+				g := fields[j]
+				if !g.json {
+					return fmt.Errorf("yaml: %v has two fields for the key %q", t, f.name)
+				}
+				if win < 0 || len(g.index) < len(fields[win].index) ||
+					len(g.index) == len(fields[win].index) && g.tagged && !fields[win].tagged {
+					win = j
+				}
+			}
+			for _, j := range ks {
+				g := fields[j]
+				if j != win && len(g.index) == len(fields[win].index) && g.tagged == fields[win].tagged {
+					win = -1 // level: neither
+					break
+				}
+			}
+			if win != k {
+				continue
+			}
 		}
-		info.byName[field.name] = len(info.fields)
-		info.fields = append(info.fields, field)
+		info.byName[f.name] = len(info.fields)
+		info.fields = append(info.fields, f.fieldInfo)
 	}
 	return nil
 }

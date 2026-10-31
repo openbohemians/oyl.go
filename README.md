@@ -29,6 +29,13 @@ do:
 - A struct's keys are its fields' `yaml` tags, else their `json` tags (so
   Kubernetes types work, `json:",inline"` included), else the field names
   lowercased; with `omitempty`, `flow`, `inline` and `-`.
+- A struct tagged for encoding/json alone (no `yaml` tags) is also read
+  by encoding/json's rules, as sigs.k8s.io/yaml reads it: an embedded
+  struct with no name in its tag is inlined (Helm's `ChartVersion` embeds
+  `*chart.Metadata` so), and a key two fields claim goes to the shallower
+  field, then the tagged one, else to neither. Elsewhere, as in go-yaml,
+  an untagged embedded struct is a key of its own and a key claimed twice
+  is an error.
 - Decoding into an interface gives `map[string]any` (or `map[any]any`
   when a key isn't a string), `[]any`, `int` (else `int64` or `uint64`),
   `float64`, `bool`, `string` and `nil`. A string field takes any
