@@ -2,6 +2,7 @@ package oyl
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -53,6 +54,51 @@ func FuzzRoundTrip(f *testing.F) {
 			if !sameData(back, v) {
 				t.Fatalf("%#v wrote %q, read by %v as %#v", v, out, d, back)
 			}
+		}
+	})
+}
+
+// Whatever the input, a document read as a Node decodes as it does read
+// directly, errors at the same line, and Marshal writes the Node as YAML
+// that reads back the same in the dialect that read it.
+func FuzzNode(f *testing.F) {
+	paths, _ := filepath.Glob("testdata/*.yaml")
+	for _, p := range paths {
+		if in, err := os.ReadFile(p); err == nil {
+			f.Add(in, uint8(0))
+		}
+	}
+	for _, in := range nodeInputs {
+		f.Add([]byte(in), uint8(1))
+	}
+	f.Add([]byte("\xb3"), uint8(2))   // invalid UTF-8, which Oyl reads as it is
+	f.Add([]byte("{![] }"), uint8(0)) // ! on a key that can't be one
+	f.Fuzz(func(t *testing.T, in []byte, dialect uint8) {
+		d := Dialect(dialect % 3)
+		var want any
+		err1 := Unmarshal(in, &want, WithDialect(d))
+		var n Node
+		if err := Unmarshal(in, &n, WithDialect(d)); err != nil || n.Kind == 0 {
+			if err == nil && err1 == nil && want != nil {
+				t.Fatalf("%q read by %v as %#v, as no Node", in, d, want)
+			}
+			return
+		}
+		var got any
+		err2 := n.Decode(&got)
+		if fmt.Sprint(err1) != fmt.Sprint(err2) || err1 == nil && !sameData(got, want) {
+			t.Fatalf("%q read by %v as %#v (%v), its Node as %#v (%v)", in, d, want, err1, got, err2)
+		}
+		if err1 != nil {
+			return
+		}
+		out, err := Marshal(&n)
+		if err != nil {
+			t.Fatalf("%q read by %v, its Node can't be written: %v", in, d, err)
+		}
+		var back any
+		if err := Unmarshal(out, &back, WithDialect(n.dialect)); err != nil || !sameData(back, want) {
+			t.Fatalf("%q read by %v as %#v, its Node written as %q, which reads back as %#v (%v)", in, d, want, out, back, err)
 		}
 	})
 }

@@ -47,7 +47,9 @@ do:
   `time.Duration` reads and writes Go durations (`1m30s`); `[]byte` reads
   and writes `!!binary`. Types implementing `Marshaler`, `Unmarshaler`,
   `encoding.TextMarshaler` or `encoding.TextUnmarshaler` handle
-  themselves.
+  themselves. `Unmarshaler` takes go-yaml v3's form,
+  `UnmarshalYAML(*oyl.Node) error`; go-yaml v2's,
+  `UnmarshalYAML(func(any) error) error`, works too.
 - `WithKnownFields()` (or `Decoder.KnownFields`) makes a key no field
   matches an error. A `Decoder` reads a stream's documents one by one,
   then gives `io.EOF`.
@@ -77,10 +79,54 @@ line breaks is a literal block (`|`), and a float always has a dot (`1.0`,
 `1.0e+20`). Map keys are sorted; nil slices and maps are `[]` and `{}`.
 Values nested deeper than `MaxDepth` are an error, which catches cycles.
 
-Where it differs from go-yaml v3: there is no `yaml.Node`, so
-`Unmarshaler` takes go-yaml v2's form, `UnmarshalYAML(func(any) error)
-error`; decoding stops at the first error, an `*oyl.Error` with the line
-and column; integers beyond 64 bits are strings.
+Where it differs from go-yaml v3: decoding stops at the first error, an
+`*oyl.Error` with the line and column; integers beyond 64 bits are
+strings; plain scalars are typed by YAML 1.2 alone by default (v3 mixes
+in YAML 1.1's: a date is a timestamp, `0777` is 511).
+
+## Nodes
+
+`oyl.Node` is go-yaml v3's `yaml.Node`: a document as written, with each
+node's kind, style, tag, value, anchor, aliases, and line and column.
+Unmarshal into a `Node` to look at a document or edit it, and `Marshal`
+it to write it back; give a struct a field of type `Node` (or `*Node`)
+to leave that part undecoded, and decode it later with `Node.Decode`:
+
+```go
+var doc struct {
+    Kind string
+    Spec oyl.Node  // decoded once the kind is known
+}
+err := oyl.Unmarshal(data, &doc)
+var spec DeploymentSpec
+err = doc.Spec.Decode(&spec)  // errors give the line in data
+```
+
+- Read from YAML, a node's `Tag` is the tag written (and `Style` has
+  `TaggedStyle`), else the one its dialect resolved: `!!str`, `!!int`,
+  `!!map`... Lines and columns count from 1, columns in characters, as
+  v3's do: checked against v3 on the 866 Kubernetes documents of "Same
+  output, checked" below, where the only differences are YAML 1.2's.
+- `Node.Decode` decodes a node as `Unmarshal` decodes the document it
+  came from, in the dialect that read it, merges and aliases included,
+  even to anchors outside the node. An edited node decodes as edited.
+- `Marshal` writes a node's styles, anchors and aliases, and its tag
+  only where it's written (`TaggedStyle`) or needed to read back the
+  same. A `!!str` that any reader would type otherwise is quoted (`"12"`,
+  `"yes"`); a node read as YAML 1.1 is written as YAML 1.1, so `on: yes`
+  stays `on: yes`.
+- `Node.Encode`, `ShortTag`, `LongTag`, `IsZero` and `SetString` work as
+  v3's do.
+- **Comments aren't kept yet**: `HeadComment`, `LineComment` and
+  `FootComment` stay empty, and `Marshal` ignores them.
+
+Where nodes differ from v3's: tags follow YAML 1.2 by default, so a
+plain date is `!!str` (v3: `!!timestamp`) and `! 12` is `!!str` (v3:
+`!!int`); a block scalar ending the input without a line break gets one,
+as YAML 1.2's test suite has it; a `*Node` field takes its node (v3
+fails); invalid UTF-8 is written as it is (v3 makes it `!!binary`); and
+`Marshal` writes a tag v3 drops when the node wouldn't read back without
+it (`!!int "12"`).
 
 ## YAML to JSON
 

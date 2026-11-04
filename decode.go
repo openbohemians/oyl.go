@@ -54,17 +54,20 @@ static void oyl_go_close(oyl_go_doc *d) {
     free(d);
 }
 
-static oyl_go_doc *oyl_go_open(const char *in, size_t len, int dialect, int max_depth) {
+// Opens input, which d takes and frees.
+static oyl_go_doc *oyl_go_open_owned(char *input, size_t len, int dialect, int max_depth) {
     oyl_go_doc *d = calloc(1, sizeof *d);
-    if (!d) return NULL;
-    d->input = malloc(len ? len : 1);
+    if (!d) {
+        free(input);
+        return NULL;
+    }
+    d->input = input;
     d->arena = oyl_arena_new(len / 2 + 4096);
     d->scratch = oyl_arena_new(4096);
     if (!d->input || !d->arena || !d->scratch) {
         oyl_go_close(d);
         return NULL;
     }
-    if (len) memcpy(d->input, in, len);
     d->len = len;
     d->parser = oyl_parser_new(d->input, len, d->arena);
     if (!d->parser) {
@@ -75,6 +78,13 @@ static oyl_go_doc *oyl_go_open(const char *in, size_t len, int dialect, int max_
     oyl_parser_set_max_depth(d->parser, max_depth);
     oyl_parser_set_dialect(d->parser, oyl_go_dialect(dialect));
     return d;
+}
+
+static oyl_go_doc *oyl_go_open(const char *in, size_t len, int dialect, int max_depth) {
+    char *input = malloc(len ? len : 1);
+    if (!input) return NULL;
+    if (len) memcpy(input, in, len);
+    return oyl_go_open_owned(input, len, dialect, max_depth);
 }
 
 static int oyl_go_fail(oyl_go_doc *d, oyl_status st, const char *msg) {
@@ -163,10 +173,141 @@ static int oyl_go_next(oyl_go_doc *d) {
     return OYL_OK;
 }
 
-static void oyl_go_mark(oyl_go_doc *d, uint32_t i, size_t *line, size_t *col) {
-    oyl_mark m = oyl_node_mark(d->tree, i);
-    *line = m.line;
-    *col = m.col;
+// ── For Nodes ──
+
+static int oyl_go_is(oyl_str a, oyl_str b) {
+    return a.len == b.len && (a.len == 0 || !memcmp(a.data, b.data, a.len));
+}
+
+// A resolved tag as oyl_go_node_info numbers it (Go's tagCodes); 255 for
+// another.
+static uint32_t oyl_go_tag_code(oyl_str tag) {
+    const oyl_str tags[] = { OYL_TAG_STR, OYL_TAG_INT, OYL_TAG_FLOAT, OYL_TAG_BOOL, OYL_TAG_NULL,
+                             OYL_TAG_SEQ, OYL_TAG_MAP, OYL_TAG_TIMESTAMP, OYL_TAG_BINARY, OYL_TAG_MERGE };
+    for (uint32_t k = 0; k < sizeof tags / sizeof *tags; k++)
+        if (oyl_go_is(tag, tags[k])) return k + 1;
+    return 255;
+}
+
+// Characters, not bytes, in d's input from line start ls to off: a column
+// as go-yaml counts it, from 0. A byte-order mark isn't one.
+static size_t oyl_go_chars(const oyl_go_doc *d, size_t ls, size_t from, size_t off) {
+    size_t chars = 0;
+    for (size_t j = from; j < off; j++) chars += ((unsigned char)d->input[j] & 0xC0) != 0x80;
+    if (ls == 0 && from == 0 && off >= 3 && !memcmp(d->input, "\xEF\xBB\xBF", 3)) chars--;
+    return chars;
+}
+
+static int oyl_go_break(const oyl_go_doc *d, size_t j) {
+    char c = d->input[j];
+    return c == '\n' || (c == '\r' && (j + 1 >= d->len || d->input[j + 1] != '\n'));
+}
+
+static size_t oyl_go_line_start(const oyl_go_doc *d, size_t at) {
+    while (at > 0 && d->input[at - 1] != '\n' && d->input[at - 1] != '\r') at--;
+    return at;
+}
+
+// Where go-yaml starts an empty value of a block mapping, which Oyl's
+// events start at the next token: just after its ':'. 0 if not such a
+// value (or no ':' is found after its key).
+static size_t oyl_go_empty_value(const oyl_go_doc *d, uint32_t i, oyl_mark *key) {
+    const oyl_node *n = &d->nodes[i];
+    if (n->kind != OYL_NODE_SCALAR || n->len || n->style != OYL_SCALAR_PLAIN || n->props || !n->parent ||
+        (n->flags & OYL_NODE_KEY))
+        return 0;
+    uint32_t p = i - n->parent, k = i - 1;
+    if (d->nodes[p].kind != OYL_NODE_MAPPING || (d->nodes[p].flags & OYL_NODE_FLOW) || k == p) return 0;
+    while (k - d->nodes[k].parent != p) k -= d->nodes[k].parent;   // up from the end of the key's subtree
+    size_t at = d->base + d->nodes[k].end, stop = d->base + n->start;
+    while (at < stop && at < d->len) {
+        char c = d->input[at];
+        if (c == ':') {
+            *key = oyl_node_mark(d->tree, k);
+            return key->line && key->offset <= at ? at + 1 : 0;
+        }
+        if (c == '#')
+            while (at < d->len && d->input[at] != '\n' && d->input[at] != '\r') at++;
+        else if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+            at++;
+        else
+            break;
+    }
+    return 0;
+}
+
+// For each of nodes [from, from + count): its line and column (counting
+// characters, from 1; both 0 without marks) and the code of its resolved
+// tag (0 if a tag is written on it, or it's an alias).
+static void oyl_go_node_info(oyl_go_doc *d, uint32_t from, uint32_t count, int marks, uint32_t *out) {
+    size_t cls = SIZE_MAX, coff = 0, cchars = 0;   // the line last counted: its start, how far, the characters
+    for (uint32_t k = 0; k < count; k++, out += 3) {
+        uint32_t i = from + k;
+        const oyl_node *n = &d->nodes[i];
+        out[0] = out[1] = out[2] = 0;
+        if (marks) {
+            oyl_mark key, m;
+            size_t after = oyl_go_empty_value(d, i, &key);
+            if (after) {   // count lines from the key
+                m = key;
+                for (size_t j = key.offset; j < after; j++) m.line += oyl_go_break(d, j);
+                m.offset = after;
+                m.col = after - oyl_go_line_start(d, after) + 1;
+            } else {
+                m = oyl_node_mark(d->tree, i);
+            }
+            if (m.line > 0 && m.col > 0 && m.col - 1 <= m.offset && m.offset <= d->len) {
+                size_t off = m.offset, ls = off - (m.col - 1), chars;
+                if (ls == cls && off >= coff)   // further along a long line: count on
+                    chars = cchars + oyl_go_chars(d, ls, coff, off);
+                else
+                    chars = oyl_go_chars(d, ls, ls, off);
+                cls = ls, coff = off, cchars = chars;
+                out[0] = (uint32_t)m.line;
+                out[1] = (uint32_t)(chars + 1);
+            }
+        }
+        if (n->kind == OYL_NODE_ALIAS || (n->props && d->props[n->props].tag_len)) continue;
+        out[2] = oyl_go_tag_code(oyl_node_tag(d->tree, i));
+    }
+}
+
+// Where the document starts, as go-yaml has it: its first directive, its
+// "---", else its root; line and column as oyl_go_node_info counts them.
+static void oyl_go_doc_mark(oyl_go_doc *d, size_t *line, size_t *col) {
+    *line = *col = 0;
+    oyl_mark m = oyl_node_mark(d->tree, 0);
+    size_t at = d->base, breaks = 0;
+    if (m.line == 0 || at > m.offset || m.offset > d->len) return;
+    int major, minor;
+    oyl_str handle, prefix;
+    if (oyl_tree_yaml_version(d->tree, &major, &minor) || oyl_tree_tag_directive(d->tree, 0, &handle, &prefix)) {
+        // Oyl's start is the "---": go-yaml's is the first directive, on
+        // the lines before it (between them, only comments and blanks)
+        size_t ls = oyl_go_line_start(d, at);
+        while (ls > 0) {
+            size_t e = ls - 1;
+            if (d->input[e] == '\n' && e > 0 && d->input[e - 1] == '\r') e--;
+            size_t pls = oyl_go_line_start(d, e), j = pls;
+            if (j < e && d->input[j] == '%') {
+                at = pls;
+            } else {
+                while (j < e && (d->input[j] == ' ' || d->input[j] == '\t')) j++;
+                if (j < e && d->input[j] != '#') break;
+            }
+            ls = pls;
+        }
+    }
+    for (size_t j = at; j < m.offset; j++) breaks += oyl_go_break(d, j);
+    if (breaks >= m.line) return;
+    size_t ls = oyl_go_line_start(d, at);
+    *line = m.line - breaks;
+    *col = oyl_go_chars(d, ls, ls, at) + 1;
+}
+
+// Node i's resolved tag, when oyl_go_node_info has no code for it.
+static oyl_str oyl_go_resolved_tag(oyl_go_doc *d, uint32_t i) {
+    return oyl_node_tag(d->tree, i);
 }
 */
 import "C"
@@ -180,6 +321,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 )
@@ -195,8 +337,10 @@ import (
 // interface is a map[string]any when its keys are strings (else
 // map[any]any), an integer an int (else int64 or uint64), and null sets
 // the zero value. A string takes any scalar's text. Types implementing
-// Unmarshaler or encoding.TextUnmarshaler decode themselves; time.Time
-// reads timestamps and time.Duration Go durations ("1m30s").
+// Unmarshaler (or go-yaml v2's form of it) or encoding.TextUnmarshaler
+// decode themselves; time.Time reads timestamps and time.Duration Go
+// durations ("1m30s"). A Node (or *Node) takes its YAML as written, a
+// DocumentNode when out is one.
 func Unmarshal(in []byte, out any, opts ...Option) error {
 	o := options{}
 	for _, opt := range opts {
@@ -285,6 +429,7 @@ type doc struct {
 	knownFields bool
 	budget      int // nodes left to visit, aliases followed
 	depth       int
+	origin      []*Node // decoding a Node: the Node behind each node
 }
 
 func openDoc(in []byte, o options) (*doc, error) {
@@ -292,13 +437,22 @@ func openDoc(in []byte, o options) (*doc, error) {
 	if len(in) > 0 {
 		p = (*C.char)(unsafe.Pointer(&in[0]))
 	}
-	c := C.oyl_go_open(p, C.size_t(len(in)), C.int(o.dialect), C.int(MaxDepth))
+	return newDoc(C.oyl_go_open(p, C.size_t(len(in)), C.int(o.dialect), C.int(MaxDepth)), len(in), o)
+}
+
+// openOwnedDoc opens size bytes at in, C memory from malloc, which the doc
+// takes and frees.
+func openOwnedDoc(in unsafe.Pointer, size int, o options) (*doc, error) {
+	return newDoc(C.oyl_go_open_owned((*C.char)(in), C.size_t(size), C.int(o.dialect), C.int(MaxDepth)), size, o)
+}
+
+func newDoc(c *C.oyl_go_doc, size int, o options) (*doc, error) {
 	if c == nil {
 		return nil, &Error{Msg: "out of memory"}
 	}
 	d := &doc{c: c, knownFields: o.knownFields}
-	if len(in) > 0 {
-		d.input = unsafe.Slice((*byte)(unsafe.Pointer(c.input)), len(in))
+	if size > 0 {
+		d.input = unsafe.Slice((*byte)(unsafe.Pointer(c.input)), size)
 	}
 	runtime.SetFinalizer(d, (*doc).close) // a Decoder left before the end
 	return d, nil
@@ -318,7 +472,7 @@ func (d *doc) next() (bool, error) {
 		return false, nil
 	}
 	if st := C.oyl_go_next(d.c); st != C.OYL_OK {
-		return false, &Error{Line: int(d.c.line), Column: int(d.c.col), Msg: C.GoString(&d.c.msg[0])}
+		return false, &Error{Line: int(d.c.line), Column: charColumn(d.input, int(d.c.line), int(d.c.col)), Msg: C.GoString(&d.c.msg[0])}
 	}
 	if d.c.tree == nil {
 		return false, nil
@@ -341,7 +495,44 @@ func (d *doc) decodeRoot(out any) error {
 	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return &Error{Msg: fmt.Sprintf("cannot decode into %T: want a non-nil pointer", out)}
 	}
+	if t := v.Type().Elem(); d.origin == nil && (t == nodeType || t == nodePtrType) {
+		n, err := d.document()
+		if err != nil {
+			return err
+		}
+		if t == nodeType {
+			v.Elem().Set(reflect.ValueOf(n).Elem())
+		} else {
+			v.Elem().Set(reflect.ValueOf(n))
+		}
+		return nil
+	}
 	return d.decode(0, v.Elem())
+}
+
+// nodeInfo is, for each of count nodes from i, its line and column (0
+// unless marks) and its tag's code (see oyl_go_node_info).
+func (d *doc) nodeInfo(i, count uint32, marks bool) []uint32 {
+	info := make([]uint32, 3*count)
+	m := C.int(0)
+	if marks {
+		m = 1
+	}
+	C.oyl_go_node_info(d.c, C.uint32_t(i), C.uint32_t(count), m, (*C.uint32_t)(unsafe.Pointer(&info[0])))
+	return info
+}
+
+// docMark is where the current document starts, as go-yaml has it.
+func (d *doc) docMark() (line, col int) {
+	var l, c C.size_t
+	C.oyl_go_doc_mark(d.c, &l, &c)
+	return int(l), int(c)
+}
+
+// resolvedTag is node i's resolved tag in full.
+func (d *doc) resolvedTag(i uint32) string {
+	t := C.oyl_go_resolved_tag(d.c, C.uint32_t(i))
+	return C.GoStringN(t.data, C.int(t.len))
 }
 
 // ── Reading nodes ───────────────────────────────────────────
@@ -373,7 +564,7 @@ func (d *doc) isNull(i uint32) bool {
 
 // shortTag names a node's type as errors give it: !!str, !!int, !!seq.
 func (d *doc) shortTag(i uint32) string {
-	if tag := d.tag(i); tag != "" {
+	if tag := d.tag(i); tag != "" && tag != "!" { // ! leaves the type to the node
 		if s, ok := strings.CutPrefix(tag, "tag:yaml.org,2002:"); ok {
 			return "!!" + s
 		}
@@ -405,10 +596,17 @@ func (d *doc) shortTag(i uint32) string {
 	return "!!str"
 }
 
+// errorf is an error at node i: where its Node is (its column counting
+// characters).
 func (d *doc) errorf(i uint32, format string, args ...any) error {
-	var line, col C.size_t
-	C.oyl_go_mark(d.c, C.uint32_t(i), &line, &col)
-	return &Error{Line: int(line), Column: int(col), Msg: fmt.Sprintf(format, args...)}
+	e := &Error{Msg: fmt.Sprintf(format, args...)}
+	if d.origin != nil {
+		e.Line, e.Column = d.origin[i].Line, d.origin[i].Column
+	} else {
+		info := d.nodeInfo(i, 1, true)
+		e.Line, e.Column = int(info[0]), int(info[1])
+	}
+	return e
 }
 
 func (d *doc) typeError(i uint32, t reflect.Type) error {
@@ -470,11 +668,61 @@ var (
 	durationType        = reflect.TypeFor[time.Duration]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 	unmarshalerType     = reflect.TypeFor[Unmarshaler]()
+	obsoleteType        = reflect.TypeFor[obsoleteUnmarshaler]()
 )
+
+// What a pointer to a type implements, of the interfaces decoding asks
+// about.
+const (
+	decodesNode = 1 << iota // Unmarshaler
+	decodesFunc             // go-yaml v2's Unmarshaler
+	decodesText             // encoding.TextUnmarshaler
+)
+
+var decoders sync.Map // reflect.Type → int, its decodes flags
+
+// decodesItself is what *t implements, asked once per type.
+func decodesItself(t reflect.Type) int {
+	if f, ok := decoders.Load(t); ok {
+		return f.(int)
+	}
+	pt, f := reflect.PointerTo(t), 0
+	if pt.Implements(unmarshalerType) {
+		f |= decodesNode
+	}
+	if pt.Implements(obsoleteType) {
+		f |= decodesFunc
+	}
+	if pt.Implements(textUnmarshalerType) {
+		f |= decodesText
+	}
+	decoders.Store(t, f)
+	return f
+}
 
 func (d *doc) decode(i uint32, out reflect.Value) error {
 	if err := d.visit(i); err != nil {
 		return err
+	}
+	switch out.Type() {
+	case nodeType: // the node as it is, an alias as an alias
+		n, err := d.node(i)
+		if err != nil {
+			return err
+		}
+		out.Set(reflect.ValueOf(n).Elem())
+		return nil
+	case nodePtrType:
+		if d.isNull(d.target(i)) {
+			out.SetZero()
+			return nil
+		}
+		n, err := d.node(i)
+		if err != nil {
+			return err
+		}
+		out.Set(reflect.ValueOf(n))
+		return nil
 	}
 	if d.kind(i) == C.OYL_NODE_ALIAS {
 		return d.decode(uint32(d.nodes[i].props), out)
@@ -489,8 +737,19 @@ func (d *doc) decode(i uint32, out reflect.Value) error {
 		}
 		return d.decode(i, out.Elem())
 	}
-	if out.CanAddr() && reflect.PointerTo(out.Type()).Implements(unmarshalerType) {
-		u := out.Addr().Interface().(Unmarshaler)
+	flags := 0
+	if out.CanAddr() {
+		flags = decodesItself(out.Type())
+	}
+	if flags&decodesNode != 0 {
+		n, err := d.node(i)
+		if err != nil {
+			return err
+		}
+		return out.Addr().Interface().(Unmarshaler).UnmarshalYAML(n)
+	}
+	if flags&decodesFunc != 0 {
+		u := out.Addr().Interface().(obsoleteUnmarshaler)
 		return u.UnmarshalYAML(func(v any) error {
 			rv := reflect.ValueOf(v)
 			if rv.Kind() != reflect.Pointer || rv.IsNil() {
@@ -551,7 +810,7 @@ func (d *doc) scalar(i uint32, out reflect.Value) error {
 		}
 		return d.typeError(i, out.Type())
 	}
-	if out.CanAddr() && reflect.PointerTo(out.Type()).Implements(textUnmarshalerType) {
+	if out.CanAddr() && decodesItself(out.Type())&decodesText != 0 {
 		if a.tagk == 2 {
 			b, err := d.binary(i)
 			if err != nil {

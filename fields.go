@@ -62,9 +62,16 @@ type Marshaler interface {
 	MarshalYAML() (any, error)
 }
 
-// Unmarshaler is a type that decodes itself: unmarshal decodes its YAML
-// into any value, as Unmarshal would.
+// Unmarshaler is a type that decodes itself from its node, as go-yaml
+// v3's does (value.Decode decodes it as Unmarshal would). A null leaves
+// the type unasked, set to its zero value.
 type Unmarshaler interface {
+	UnmarshalYAML(value *Node) error
+}
+
+// obsoleteUnmarshaler is go-yaml v2's Unmarshaler, which decoding still
+// honors: unmarshal decodes the type's YAML into any value.
+type obsoleteUnmarshaler interface {
 	UnmarshalYAML(unmarshal func(any) error) error
 }
 

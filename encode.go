@@ -18,6 +18,10 @@ enum {
     OYL_GO_SEQ_END,
     OYL_GO_MAP,         // then 1 for flow style, else 0
     OYL_GO_MAP_END,
+    OYL_GO_NODE_SCALAR, // a Node's: then flags (a style 0-4, 8 tagged, its dialect << 4), anchor, tag, text
+    OYL_GO_NODE_SEQ,    // then flags (1 flow, 8 tagged), anchor, tag; ended by OYL_GO_SEQ_END
+    OYL_GO_NODE_MAP,    // the same, ended by OYL_GO_MAP_END
+    OYL_GO_ALIAS,       // then the anchor's name
 };
 
 typedef struct {
@@ -46,6 +50,39 @@ static oyl_str oyl_go_read_str(const unsigned char **at) {
     oyl_str s = { (const char *)*at + 4, n };
     *at += 4 + n;
     return s;
+}
+
+// A string that may be absent: empty is none.
+static oyl_str oyl_go_read_opt(const unsigned char **at) {
+    oyl_str s = oyl_go_read_str(at);
+    return s.len ? s : OYL_STR_NULL;
+}
+
+static const oyl_schema *oyl_go_schema(int d) {
+    return d == 1 ? oyl_schema_yaml11() : d == 2 ? oyl_schema_goyaml2() : oyl_schema_core();
+}
+
+// A Node's scalar, its tag written only where the node is tagged (flag 8)
+// or wouldn't read back the same without it. A string written plain that
+// a reader would type otherwise is quoted instead.
+static oyl_status oyl_go_node_scalar(oyl_emitter *e, unsigned f, oyl_str anchor, oyl_str tag, oyl_str s) {
+    static const oyl_scalar_style styles[] = { OYL_SCALAR_PLAIN, OYL_SCALAR_SINGLE_QUOTED, OYL_SCALAR_DOUBLE_QUOTED,
+                                               OYL_SCALAR_LITERAL, OYL_SCALAR_FOLDED };
+    const oyl_str merge = { "<<", 2 };
+    oyl_scalar_style style = styles[(f & 7) < 5 ? (f & 7) : 0];
+    if (!(f & 8) && tag.len) {
+        if (style != OYL_SCALAR_PLAIN) {
+            if (oyl_go_same(tag, OYL_TAG_STR)) tag = OYL_STR_NULL;
+        } else if (oyl_go_same(tag, OYL_TAG_STR)) {
+            tag = OYL_STR_NULL;
+            if (oyl_go_typed(s) || oyl_go_same(s, merge)) style = OYL_SCALAR_DOUBLE_QUOTED;
+        } else if (oyl_go_same(tag, OYL_TAG_MERGE)
+                       ? oyl_go_same(s, merge)
+                       : oyl_go_same(oyl_schema_resolve(oyl_go_schema(f >> 4 & 3), s, OYL_SCALAR_PLAIN), tag)) {
+            tag = OYL_STR_NULL;
+        }
+    }
+    return oyl_emit_scalar(e, s, style, anchor, tag);
 }
 
 static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, oyl_go_emitted *r) {
@@ -84,6 +121,22 @@ static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, oyl_go_
         case OYL_GO_SEQ_END: st = oyl_emit_sequence_end(e); break;
         case OYL_GO_MAP:     st = oyl_emit_mapping_start(e, OYL_STR_NULL, OYL_STR_NULL, *at++ != 0); break;
         case OYL_GO_MAP_END: st = oyl_emit_mapping_end(e); break;
+        case OYL_GO_NODE_SCALAR: {
+            unsigned f = *at++;
+            oyl_str anchor = oyl_go_read_opt(&at), tag = oyl_go_read_opt(&at);
+            st = oyl_go_node_scalar(e, f, anchor, tag, oyl_go_read_str(&at));
+            break;
+        }
+        case OYL_GO_NODE_SEQ:
+        case OYL_GO_NODE_MAP: {
+            int seq = at[-1] == OYL_GO_NODE_SEQ;
+            unsigned f = *at++;
+            oyl_str anchor = oyl_go_read_opt(&at), tag = oyl_go_read_opt(&at);
+            if (!(f & 8) && oyl_go_same(tag, seq ? OYL_TAG_SEQ : OYL_TAG_MAP)) tag = OYL_STR_NULL;
+            st = seq ? oyl_emit_sequence_start(e, anchor, tag, f & 1) : oyl_emit_mapping_start(e, anchor, tag, f & 1);
+            break;
+        }
+        case OYL_GO_ALIAS:   st = oyl_emit_alias(e, oyl_go_read_str(&at)); break;
         default:             st = OYL_ERR_INPUT; break;
         }
     }
@@ -184,7 +237,16 @@ func (enc *Encoder) Close() error {
 func marshal(in any, indent int) ([]byte, error) {
 	e := encoder{}
 	e.buf = append(e.buf, C.OYL_GO_DOC)
-	if err := e.value(reflect.ValueOf(in), false); err != nil {
+	var err error
+	if n := docNode(in); n != nil {
+		if len(n.Content) != 1 {
+			return nil, &Error{Msg: fmt.Sprintf("cannot encode a document node with %d root nodes", len(n.Content))}
+		}
+		err = e.node(n.Content[0])
+	} else {
+		err = e.value(reflect.ValueOf(in), false)
+	}
+	if err != nil {
 		return nil, err
 	}
 	e.buf = append(e.buf, C.OYL_GO_DOC_END)
@@ -198,10 +260,51 @@ func marshal(in any, indent int) ([]byte, error) {
 	return out, nil
 }
 
+// docNode is in as a DocumentNode, else nil.
+func docNode(in any) *Node {
+	switch n := in.(type) {
+	case *Node:
+		if n != nil && n.Kind == DocumentNode {
+			return n
+		}
+	case Node:
+		if n.Kind == DocumentNode {
+			return &n
+		}
+	}
+	return nil
+}
+
+// nodeText writes n as YAML that reads back as n in dialect, for
+// Node.Decode: in C memory from malloc, for openOwnedDoc, with the Node
+// behind each node written, in order.
+func nodeText(n *Node, dialect Dialect) (unsafe.Pointer, int, []*Node, error) {
+	e := encoder{decoding: true, dialect: dialect, anchors: map[string]*Node{}}
+	e.buf = append(e.buf, C.OYL_GO_DOC)
+	if err := e.node(n); err != nil {
+		return nil, 0, nil, err
+	}
+	e.buf = append(e.buf, C.OYL_GO_DOC_END)
+	var r C.oyl_go_emitted
+	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), 2, &r)
+	if r.status != C.OYL_OK {
+		return nil, 0, nil, &Error{Msg: C.GoString(&r.msg[0])}
+	}
+	return unsafe.Pointer(r.out), int(r.len), e.origin, nil
+}
+
 // encoder turns Go values into events for C.
 type encoder struct {
 	buf   []byte
 	depth int
+
+	// Writing a Node for Node.Decode, to read back in dialect: origin is
+	// the Node behind each node written, anchors the node each anchor
+	// name was last given to.
+	decoding bool
+	dialect  Dialect
+	origin   []*Node
+	anchors  map[string]*Node
 }
 
 func (e *encoder) str(s string) {
@@ -256,6 +359,13 @@ func (e *encoder) value(v reflect.Value, flow bool) error {
 		return nil
 	}
 	t := v.Type()
+	if t == nodeType {
+		if v.CanAddr() {
+			return e.node(v.Addr().Interface().(*Node))
+		}
+		n := v.Interface().(Node)
+		return e.node(&n)
+	}
 	if !t.Implements(marshalerType) && !t.Implements(textMarshalerType) && v.CanAddr() {
 		if pt := reflect.PointerTo(t); pt.Implements(marshalerType) || pt.Implements(textMarshalerType) {
 			v, t = v.Addr(), pt
@@ -311,6 +421,114 @@ func (e *encoder) value(v reflect.Value, flow bool) error {
 		return &Error{Msg: fmt.Sprintf("cannot marshal type %v", t)}
 	}
 	return nil
+}
+
+// node writes a Node as it is: its kind, styles, anchor and aliases, and
+// its tag where it's needed (see oyl_go_node_scalar). Decoding, an alias
+// to a node not written before it is written as that node.
+func (e *encoder) node(n *Node) error {
+	if n == nil { // a document's root or a node's content, set to nil
+		if e.decoding {
+			return &Error{Msg: "cannot decode a nil node"}
+		}
+		return &Error{Msg: "cannot encode a nil node"}
+	}
+	if n.Kind == 0 && n.IsZero() {
+		e.record(n)
+		e.plain("null")
+		return nil
+	}
+	dialect := n.dialect
+	if e.decoding {
+		dialect = e.dialect
+	}
+	flags := byte(dialect) << 4
+	if n.Style&TaggedStyle != 0 {
+		flags |= 8
+	}
+	tag := longTag(n.Tag)
+	switch n.Kind {
+	case ScalarNode:
+		value := n.Value // invalid UTF-8 too, as Oyl reads it (go-yaml v3 makes it !!binary)
+		switch {
+		case n.Style&DoubleQuotedStyle != 0:
+			flags |= 2
+		case n.Style&SingleQuotedStyle != 0:
+			flags |= 1
+		case n.Style&LiteralStyle != 0:
+			flags |= 3
+		case n.Style&FoldedStyle != 0:
+			flags |= 4
+		case strings.Contains(value, "\n"):
+			flags |= 3
+		}
+		e.record(n)
+		e.buf = append(e.buf, C.OYL_GO_NODE_SCALAR, flags)
+		e.str(n.Anchor)
+		e.str(tag)
+		e.str(value)
+		return nil
+	case SequenceNode, MappingNode:
+		op, end := byte(C.OYL_GO_NODE_SEQ), byte(C.OYL_GO_SEQ_END)
+		kids := n.Content
+		if n.Kind == MappingNode {
+			op, end = C.OYL_GO_NODE_MAP, C.OYL_GO_MAP_END
+			kids = kids[:len(kids)&^1] // as go-yaml v3, a key without a value is dropped
+		}
+		if n.Style&FlowStyle != 0 {
+			flags |= 1
+		}
+		if e.depth++; e.depth > MaxDepth {
+			return &Error{Msg: fmt.Sprintf("nesting deeper than %d (a cycle?)", MaxDepth)}
+		}
+		e.record(n)
+		e.buf = append(e.buf, op, flags)
+		e.str(n.Anchor)
+		e.str(tag)
+		for _, kid := range kids {
+			if err := e.node(kid); err != nil {
+				return err
+			}
+		}
+		e.end(end)
+		return nil
+	case AliasNode:
+		name := n.Value
+		if e.decoding {
+			// decoded as go-yaml v3 does, by Alias; written as its node
+			// when that wasn't written before it under its anchor
+			if t := n.Alias; t != nil {
+				if t.Anchor == "" || e.anchors[t.Anchor] != t {
+					if e.depth++; e.depth > MaxDepth {
+						return &Error{Msg: fmt.Sprintf("nesting deeper than %d (a cycle?)", MaxDepth)}
+					}
+					err := e.node(t)
+					e.depth--
+					return err
+				}
+				name = t.Anchor
+			}
+		} else if name == "" && n.Alias != nil {
+			name = n.Alias.Anchor
+		}
+		e.record(n)
+		e.buf = append(e.buf, C.OYL_GO_ALIAS)
+		e.str(name)
+		return nil
+	case DocumentNode:
+		return &Error{Msg: "cannot encode a document node inside another node"}
+	}
+	return &Error{Msg: fmt.Sprintf("cannot encode node with unknown kind %d", n.Kind)}
+}
+
+// record notes, decoding, the Node behind the next node written.
+func (e *encoder) record(n *Node) {
+	if e.decoding {
+		e.origin = append(e.origin, n)
+		if n.Anchor != "" && n.Kind != AliasNode {
+			e.anchors[n.Anchor] = n
+		}
+	}
 }
 
 // formatFloat is Go's shortest float as every reader takes a float: with

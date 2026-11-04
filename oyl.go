@@ -73,8 +73,10 @@ static void oyl_go_yaml_to_json(const char *yaml, size_t len, int strict, int ma
 import "C"
 
 import (
+	"bytes"
 	"fmt"
 	"runtime"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -84,7 +86,9 @@ import (
 // runs it on threads whose stacks may be small, so the default is Oyl's.
 const MaxDepth = 256
 
-// Error is YAML that couldn't be converted, with where (1-based).
+// Error is YAML that couldn't be read or decoded, with where: Line and
+// Column from 1, Column counting characters as Node.Column does (0 when
+// there is no place, as for a Node made in Go).
 type Error struct {
 	Line, Column int
 	Msg          string
@@ -122,9 +126,30 @@ func convert(y []byte, strict bool) ([]byte, error) {
 	C.oyl_go_yaml_to_json(in, C.size_t(len(y)), s, C.int(MaxDepth), &r)
 	runtime.KeepAlive(y)
 	if r.status != C.OYL_OK {
-		return nil, &Error{Line: int(r.line), Column: int(r.col), Msg: C.GoString(&r.msg[0])}
+		return nil, &Error{Line: int(r.line), Column: charColumn(y, int(r.line), int(r.col)), Msg: C.GoString(&r.msg[0])}
 	}
 	out := C.GoBytes(unsafe.Pointer(r.json), C.int(r.len))
 	C.free(unsafe.Pointer(r.json))
 	return out, nil
+}
+
+// charColumn is a column counting bytes on a line of in (both from 1)
+// counted in characters.
+func charColumn(in []byte, line, col int) int {
+	if line < 1 || col < 1 {
+		return col
+	}
+	start := 0
+	for l := 1; l < line; l++ {
+		i := bytes.IndexAny(in[start:], "\r\n")
+		if i < 0 {
+			return col
+		}
+		start += i + 1
+		if in[start-1] == '\r' && start < len(in) && in[start] == '\n' {
+			start++
+		}
+	}
+	end := min(start+col-1, len(in))
+	return utf8.RuneCount(in[start:end]) + 1
 }
