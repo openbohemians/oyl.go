@@ -32,7 +32,8 @@ enum {
 };
 
 typedef struct {
-    char  *out;     // malloc'd, for Go to copy and free
+    char  *out;     // oyl_go_emit's: malloc'd, for Go to copy and free;
+                    // oyl_go_write's: the emitter's, until its next call
     size_t len;
     int    status;
     size_t event;   // given events: the one that failed, from 0
@@ -100,20 +101,10 @@ static uint32_t oyl_go_read_u32(const unsigned char **at) {
     return n;
 }
 
-// Writes the events ev holds. Given events (an Emitter's) start and end
-// the stream themselves; otherwise it is started and ended here.
-static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, int given, oyl_go_emitted *r) {
-    memset(r, 0, sizeof *r);
-    oyl_arena *a = oyl_arena_new(len + 4096);
-    oyl_emitter *e = a ? oyl_emitter_new(a) : NULL;
-    if (!e) {
-        r->status = OYL_ERR_MEMORY;
-        snprintf(r->msg, sizeof r->msg, "out of memory");
-        oyl_arena_free(a);
-        return;
-    }
-    oyl_emitter_set_indent(e, indent);
-    oyl_status st = given ? OYL_OK : oyl_emit_stream_start(e);
+// Gives e the events ev holds, counting in r->event those that are an
+// Emitter's events (a document's directives are part of its start).
+static oyl_status oyl_go_apply(oyl_emitter *e, const unsigned char *ev, size_t len, oyl_go_emitted *r) {
+    oyl_status st = OYL_OK;
     const unsigned char *at = ev, *end = ev + len;
     while (st == OYL_OK && at < end) {
         unsigned char op = *at++;
@@ -171,28 +162,91 @@ static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, int giv
         }
         default:             st = OYL_ERR_INPUT; break;
         }
-        // a document's directives are part of its start
         if (st == OYL_OK && op != OYL_GO_YAML && op != OYL_GO_TAG) r->event++;
     }
-    if (st == OYL_OK && !given) st = oyl_emit_stream_end(e);
+    return st;
+}
+
+static void oyl_go_failed(oyl_go_emitted *r, oyl_status st) {
+    r->status = st;
+    snprintf(r->msg, sizeof r->msg, "%s", st == OYL_ERR_MEMORY ? "out of memory" : oyl_status_str(st));
+}
+
+// Writes the events ev holds as a stream, started and ended here, for
+// Marshal and Node.Decode.
+static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, oyl_go_emitted *r) {
+    memset(r, 0, sizeof *r);
+    oyl_arena *a = oyl_arena_new(256);   // the emitter's output isn't copied into it
+    oyl_emitter *e = a ? oyl_emitter_new(a) : NULL;
+    if (!e) {
+        oyl_go_failed(r, OYL_ERR_MEMORY);
+        oyl_arena_free(a);
+        return;
+    }
+    oyl_emitter_set_indent(e, indent);
+    oyl_status st = oyl_emit_stream_start(e);
+    if (st == OYL_OK) st = oyl_go_apply(e, ev, len, r);
+    if (st == OYL_OK) st = oyl_emit_stream_end(e);
+    oyl_str out;
+    if (st == OYL_OK) st = oyl_emitter_take(e, &out);
     if (st == OYL_OK) {
-        oyl_str out = oyl_emitter_output(e);
-        r->out = malloc(out.len ? out.len : 1);
-        if (out.data && r->out) {
+        if ((r->out = malloc(out.len ? out.len : 1))) {
             memcpy(r->out, out.data, out.len);
             r->len = out.len;
         } else {
             st = OYL_ERR_MEMORY;
         }
     }
-    if (st != OYL_OK) {
-        free(r->out);
-        r->out = NULL;
-        snprintf(r->msg, sizeof r->msg, "%s", st == OYL_ERR_MEMORY ? "out of memory" : oyl_status_str(st));
-    }
-    r->status = st;
+    if (st != OYL_OK) oyl_go_failed(r, st);
     oyl_emitter_free(e);
     oyl_arena_free(a);
+}
+
+// An Emitter's emitter, kept from one document to the next, and what its
+// last write gave.
+typedef struct {
+    oyl_arena     *arena;
+    oyl_emitter   *e;
+    oyl_go_emitted r;
+} oyl_go_writer;
+
+static oyl_go_writer *oyl_go_writer_new(int indent) {
+    oyl_go_writer *w = calloc(1, sizeof *w);
+    if (!w) return NULL;
+    w->arena = oyl_arena_new(256);
+    w->e = w->arena ? oyl_emitter_new(w->arena) : NULL;
+    if (!w->e) {
+        oyl_arena_free(w->arena);
+        free(w);
+        return NULL;
+    }
+    oyl_emitter_set_indent(w->e, indent);
+    return w;
+}
+
+static void oyl_go_writer_free(oyl_go_writer *w) {
+    if (!w) return;
+    oyl_emitter_free(w->e);
+    oyl_arena_free(w->arena);
+    free(w);
+}
+
+// Writes the events ev holds; then, when take (between documents), hands
+// over the output so far in w->r.out: the emitter's own buffer, for Go to
+// write out before its next call. An error is the emitter's last.
+static int oyl_go_write(oyl_go_writer *w, const unsigned char *ev, size_t len, int take) {
+    oyl_go_emitted *r = &w->r;
+    r->out = NULL, r->len = 0, r->event = 0, r->status = OYL_OK;
+    oyl_status st = oyl_go_apply(w->e, ev, len, r);
+    oyl_str out = { "", 0 };
+    if (st == OYL_OK && take) st = oyl_emitter_take(w->e, &out);
+    if (st != OYL_OK) {
+        oyl_go_failed(r, st);
+        return st;
+    }
+    r->out = (char *)out.data;
+    r->len = out.len;
+    return OYL_OK;
 }
 */
 import "C"
@@ -206,6 +260,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -285,7 +340,7 @@ func marshal(in any, indent int) ([]byte, error) {
 	}
 	e.buf = append(e.buf, C.OYL_GO_DOC_END)
 	var r C.oyl_go_emitted
-	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), C.int(indent), 0, &r)
+	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), C.int(indent), &r)
 	if r.status != C.OYL_OK {
 		return nil, &Error{Msg: C.GoString(&r.msg[0])}
 	}
@@ -320,7 +375,7 @@ func nodeText(n *Node, dialect Dialect) (unsafe.Pointer, int, []*Node, error) {
 	}
 	e.buf = append(e.buf, C.OYL_GO_DOC_END)
 	var r C.oyl_go_emitted
-	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), 2, 0, &r)
+	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), 2, &r)
 	if r.status != C.OYL_OK {
 		return nil, 0, nil, &Error{Msg: C.GoString(&r.msg[0])}
 	}
@@ -794,17 +849,25 @@ func toFloat(v reflect.Value) float64 {
 // double-quoted. Tags are written as given, a document's Directives
 // before it, and "---" where YAML needs one though Implicit.
 //
-// The YAML goes to w at StreamEndEvent. Events out of order (two roots, a
+// Each document goes to w at its DocumentEndEvent, in one Write, so a
+// stream is held a document at a time. Events out of order (two roots, a
 // mapping ended after a key, an end that doesn't match its start), and
-// anchors, aliases or directives YAML can't hold, are an error then,
-// naming the event.
+// anchors, aliases or directives YAML can't hold, are an error by the end
+// of their document, naming the event: the documents before it are
+// written, and nothing of it.
 type Emitter struct {
 	w      io.Writer
 	indent int
 	enc    encoder
-	kinds  []byte // of the events given
+	kinds  []byte // of the events in enc
+	done   int    // events written before those
+	c      *C.oyl_go_writer
 	err    error
 }
+
+// emitBatch is how much of a long document's events an Emitter collects
+// before giving them to C, which keeps its output until the document ends.
+const emitBatch = 1 << 20
 
 // NewEmitter returns an Emitter writing to w, in block style with a
 // 2-space indent.
@@ -812,13 +875,17 @@ func NewEmitter(w io.Writer) *Emitter {
 	return &Emitter{w: w, indent: 2}
 }
 
-// SetIndent sets the spaces per indentation level, 1 to 10 (default 2).
+// SetIndent sets the spaces per indentation level, 1 to 10 (default 2),
+// for the documents written after.
 func (e *Emitter) SetIndent(spaces int) {
 	e.indent = max(1, min(spaces, 10))
+	if e.c != nil {
+		C.oyl_emitter_set_indent(e.c.e, C.int(e.indent))
+	}
 }
 
-// Emit gives the next event, writing the stream at StreamEndEvent. After
-// an error, or the stream's end, it returns an error.
+// Emit gives the next event, writing each document at its end. After an
+// error, or the stream's end, it returns an error.
 func (e *Emitter) Emit(ev Event) error {
 	if e.err != nil {
 		return e.err
@@ -834,7 +901,7 @@ func (e *Emitter) Emit(ev Event) error {
 			if d.Version != "" {
 				major, minor, ok := yamlVersion(d.Version)
 				if !ok {
-					return e.fail(&Error{Msg: fmt.Sprintf("event %d (%v): %%YAML %q isn't a version", len(e.kinds)+1, ev.Kind, d.Version)})
+					return e.fail(&Error{Msg: fmt.Sprintf("event %d (%v): %%YAML %q isn't a version", e.done+len(e.kinds)+1, ev.Kind, d.Version)})
 				}
 				b.buf = append(b.buf, C.OYL_GO_YAML)
 				b.buf = binary.NativeEndian.AppendUint32(b.buf, major)
@@ -870,36 +937,67 @@ func (e *Emitter) Emit(ev Event) error {
 		b.buf = append(b.buf, C.OYL_GO_ALIAS)
 		b.str(ev.Value)
 	default:
-		return e.fail(&Error{Msg: fmt.Sprintf("event %d: unknown kind %d", len(e.kinds)+1, int(ev.Kind))})
+		return e.fail(&Error{Msg: fmt.Sprintf("event %d: unknown kind %d", e.done+len(e.kinds)+1, int(ev.Kind))})
 	}
 	e.kinds = append(e.kinds, byte(ev.Kind))
-	if ev.Kind == StreamEndEvent {
-		return e.write()
+	switch {
+	case ev.Kind == DocumentEndEvent:
+		return e.write(true)
+	case ev.Kind == StreamEndEvent:
+		if err := e.write(true); err != nil {
+			return err
+		}
+		e.close()
+		e.err = &Error{Msg: "the stream has ended"}
+	case len(e.enc.buf) >= emitBatch:
+		return e.write(false)
 	}
 	return nil
 }
 
-// write writes the stream to w.
-func (e *Emitter) write() error {
-	var r C.oyl_go_emitted
+// write gives C the events collected; then, when take, writes the output
+// so far to w.
+func (e *Emitter) write(take bool) error {
+	if e.c == nil {
+		if e.c = C.oyl_go_writer_new(C.int(e.indent)); e.c == nil {
+			return e.fail(&Error{Msg: "out of memory"})
+		}
+		runtime.SetFinalizer(e, (*Emitter).close) // an Emitter left before the end
+	}
 	buf := e.enc.buf
-	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), C.int(e.indent), 1, &r)
-	e.enc.buf = nil
-	if r.status != C.OYL_OK {
+	st := C.oyl_go_write(e.c, (*C.uchar)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), C.int(flag(take)))
+	e.enc.buf = buf[:0]
+	r := &e.c.r
+	if st != C.OYL_OK {
 		i := min(int(r.event), len(e.kinds)-1)
-		return e.fail(&Error{Msg: fmt.Sprintf("event %d (%v): %s", i+1, EventKind(e.kinds[i]), C.GoString(&r.msg[0]))})
+		return e.fail(&Error{Msg: fmt.Sprintf("event %d (%v): %s", e.done+i+1, EventKind(e.kinds[i]), C.GoString(&r.msg[0]))})
 	}
-	defer C.free(unsafe.Pointer(r.out))
-	if _, err := e.w.Write(unsafe.Slice((*byte)(unsafe.Pointer(r.out)), r.len)); err != nil {
-		return e.fail(err)
+	e.done += len(e.kinds)
+	e.kinds = e.kinds[:0]
+	if r.len > 0 {
+		// the emitter's own buffer: written before the next call on it
+		_, err := e.w.Write(unsafe.Slice((*byte)(unsafe.Pointer(r.out)), r.len))
+		runtime.KeepAlive(e) // its finalizer would free the buffer
+		if err != nil {
+			return e.fail(err)
+		}
 	}
-	e.err = &Error{Msg: "the stream has ended"}
 	return nil
+}
+
+func (e *Emitter) close() {
+	if e.c != nil {
+		C.oyl_go_writer_free(e.c)
+		e.c = nil
+		runtime.SetFinalizer(e, nil)
+	}
 }
 
 func (e *Emitter) fail(err error) error {
 	e.err = err
 	e.enc.buf = nil
+	e.kinds = nil
+	e.close()
 	return err
 }
 

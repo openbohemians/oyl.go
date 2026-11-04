@@ -165,10 +165,13 @@ for {
   places and some styles: a folded scalar is written literal (its text is
   already folded), and a scalar is double-quoted where its style can't
   keep its text, as is a `!!str` that would read as a number or bool
-  untagged. It writes to its `io.Writer` at `StreamEndEvent`, and events
-  out of order are an error then, naming the event. Checked on the 866
-  Kubernetes documents of "Same output, checked" below: their events,
-  written and read back, are the same in all three dialects.
+  untagged. It writes each document to its `io.Writer` at the document's
+  `DocumentEndEvent`, in one `Write`, so it holds a stream one document
+  at a time. Events out of order are an error by the end of their
+  document, naming the event; the documents before it stay written.
+  Checked on the 866 Kubernetes documents of "Same output, checked"
+  below: their events, written and read back, are the same in all three
+  dialects.
 
 ## YAML to JSON
 
@@ -261,7 +264,7 @@ writing too:
 
 Events have no counterpart in go-yaml: a `Parser` reads the 866
 documents at 308 MB/s and the CRD at 165 MB/s, and an `Emitter` writes
-their events at 387 and 148 MB/s.
+their events at 437 and 213 MB/s.
 
 (Intel Core Ultra 7 155H, one core, Go 1.27.)
 

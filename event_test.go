@@ -2,6 +2,7 @@ package oyl
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -299,18 +300,128 @@ func TestEventErrors(t *testing.T) {
 			t.Errorf("%v: %v, want %s", c.evs, err, c.want)
 		}
 	}
+	// each document is written at its end; one that fails isn't, and the
+	// ones before it stay written
 	var out bytes.Buffer
 	e := NewEmitter(&out)
 	for _, ev := range append([]Event{{Kind: StreamStartEvent}}, doc(scalar("a"))...) {
-		e.Emit(ev)
+		if err := e.Emit(ev); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if out.Len() != 0 {
-		t.Errorf("written before the stream's end: %q", out.String())
+	if out.String() != "a\n" {
+		t.Errorf("a document not written at its end: %q", out.String())
 	}
 	if err := e.Emit(Event{Kind: StreamEndEvent}); err != nil || out.String() != "a\n" {
 		t.Errorf("%q %v", out.String(), err)
 	}
 	if err := e.Emit(Event{Kind: StreamStartEvent}); err == nil {
 		t.Error("emitted after the stream's end")
+	}
+	out.Reset()
+	e = NewEmitter(&out)
+	for _, ev := range append(append([]Event{{Kind: StreamStartEvent}}, doc(scalar("a"))...), doc(scalar("b"), scalar("c"))...) {
+		if err = e.Emit(ev); err != nil {
+			break
+		}
+	}
+	if err == nil || err.Error() != "yaml: event 7 (Scalar): emit error" || out.String() != "a\n" {
+		t.Errorf("a second root: %q %v", out.String(), err)
+	}
+	if err2 := e.Emit(Event{Kind: StreamEndEvent}); err2 != err {
+		t.Errorf("after the error: %v", err2)
+	}
+}
+
+// A document too long to collect whole is given to C in parts, and still
+// written once, at its end; an error in it names its event.
+func TestEmitterLongDocument(t *testing.T) {
+	const n = 150000 // over emitBatch bytes of events
+	evs := []Event{{Kind: StreamStartEvent}, {Kind: DocumentStartEvent, Implicit: true}, {Kind: SequenceStartEvent}}
+	var want strings.Builder
+	for i := 0; i < n; i++ {
+		v := fmt.Sprintf("x%d", i)
+		evs = append(evs, Event{Kind: ScalarEvent, Value: v})
+		want.WriteString("- " + v + "\n")
+	}
+	tail := []Event{{Kind: SequenceEndEvent}, {Kind: DocumentEndEvent, Implicit: true}}
+	var out bytes.Buffer
+	writes := 0
+	e := NewEmitter(writerFunc(func(p []byte) (int, error) { writes++; return out.Write(p) }))
+	for _, ev := range append(append(evs, tail...), Event{Kind: StreamEndEvent}) {
+		if err := e.Emit(ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == ScalarEvent && out.Len() > 0 {
+			t.Fatal("written before the document's end")
+		}
+	}
+	if out.String() != want.String() || writes != 1 {
+		t.Errorf("%d bytes in %d writes, want %d in 1", out.Len(), writes, want.Len())
+	}
+	out.Reset()
+	e = NewEmitter(&out)
+	var err error
+	for _, ev := range append(evs, Event{Kind: MappingEndEvent}) {
+		if err = e.Emit(ev); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = e.Emit(Event{Kind: DocumentEndEvent, Implicit: true})
+	}
+	if want := fmt.Sprintf("yaml: event %d (MappingEnd): emit error", n+4); err == nil || err.Error() != want || out.Len() != 0 {
+		t.Errorf("%d bytes written, %v, want %s", out.Len(), err, want)
+	}
+}
+
+// SetIndent between documents sets the next one's indentation.
+func TestEmitterIndent(t *testing.T) {
+	var out bytes.Buffer
+	e := NewEmitter(&out)
+	doc := []Event{{Kind: DocumentStartEvent, Implicit: true}, {Kind: MappingStartEvent}, {Kind: ScalarEvent, Value: "a"},
+		{Kind: MappingStartEvent}, {Kind: ScalarEvent, Value: "b"}, {Kind: ScalarEvent, Value: "c"}, {Kind: MappingEndEvent},
+		{Kind: MappingEndEvent}, {Kind: DocumentEndEvent, Implicit: true}}
+	e.SetIndent(3)
+	evs := append([]Event{{Kind: StreamStartEvent}}, doc...)
+	for i, ev := range append(append(evs, doc...), Event{Kind: StreamEndEvent}) {
+		if i == len(evs) {
+			e.SetIndent(5)
+		}
+		if err := e.Emit(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := "a:\n   b: c\n---\na:\n     b: c\n"; out.String() != want {
+		t.Errorf("%q, want %q", out.String(), want)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A Writer's error ends the stream, with the documents before written.
+func TestEmitterWriteError(t *testing.T) {
+	fail := errors.New("disk full")
+	calls := 0
+	e := NewEmitter(writerFunc(func(p []byte) (int, error) {
+		if calls++; calls == 2 {
+			return 0, fail
+		}
+		return len(p), nil
+	}))
+	doc := []Event{{Kind: DocumentStartEvent, Implicit: true}, {Kind: ScalarEvent, Value: "a"}, {Kind: DocumentEndEvent, Implicit: true}}
+	var err error
+	for _, ev := range append(append(append([]Event{{Kind: StreamStartEvent}}, doc...), doc...), doc...) {
+		if err = e.Emit(ev); err != nil {
+			break
+		}
+	}
+	if err != fail || calls != 2 {
+		t.Errorf("%v after %d writes", err, calls)
+	}
+	if err2 := e.Emit(Event{Kind: StreamEndEvent}); err2 != fail {
+		t.Errorf("after the error: %v", err2)
 	}
 }
