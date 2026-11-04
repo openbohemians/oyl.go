@@ -1,6 +1,7 @@
 package oyl
 
 /*
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,12 +23,19 @@ enum {
     OYL_GO_NODE_SEQ,    // then flags (1 flow, 8 tagged), anchor, tag; ended by OYL_GO_SEQ_END
     OYL_GO_NODE_MAP,    // the same, ended by OYL_GO_MAP_END
     OYL_GO_ALIAS,       // then the anchor's name
+    OYL_GO_STREAM,      // an Emitter's events: the stream starts
+    OYL_GO_STREAM_END,
+    OYL_GO_EV_DOC,      // a document starts: then 1 if implicit (no "---"), else 0
+    OYL_GO_EV_DOC_END,  // then 1 if implicit (no "..."), else 0
+    OYL_GO_YAML,        // %YAML for the next document: then major and minor (uint32 each)
+    OYL_GO_TAG,         // %TAG for the next document: then handle, prefix
 };
 
 typedef struct {
     char  *out;     // malloc'd, for Go to copy and free
     size_t len;
     int    status;
+    size_t event;   // given events: the one that failed, from 0
     char   msg[200];
 } oyl_go_emitted;
 
@@ -85,7 +93,16 @@ static oyl_status oyl_go_node_scalar(oyl_emitter *e, unsigned f, oyl_str anchor,
     return oyl_emit_scalar(e, s, style, anchor, tag);
 }
 
-static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, oyl_go_emitted *r) {
+static uint32_t oyl_go_read_u32(const unsigned char **at) {
+    uint32_t n;
+    memcpy(&n, *at, 4);
+    *at += 4;
+    return n;
+}
+
+// Writes the events ev holds. Given events (an Emitter's) start and end
+// the stream themselves; otherwise it is started and ended here.
+static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, int given, oyl_go_emitted *r) {
     memset(r, 0, sizeof *r);
     oyl_arena *a = oyl_arena_new(len + 4096);
     oyl_emitter *e = a ? oyl_emitter_new(a) : NULL;
@@ -96,10 +113,11 @@ static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, oyl_go_
         return;
     }
     oyl_emitter_set_indent(e, indent);
-    oyl_status st = oyl_emit_stream_start(e);
+    oyl_status st = given ? OYL_OK : oyl_emit_stream_start(e);
     const unsigned char *at = ev, *end = ev + len;
     while (st == OYL_OK && at < end) {
-        switch (*at++) {
+        unsigned char op = *at++;
+        switch (op) {
         case OYL_GO_DOC:     st = oyl_emit_document_start(e, true); break;
         case OYL_GO_DOC_END: st = oyl_emit_document_end(e, true); break;
         case OYL_GO_PLAIN:
@@ -137,10 +155,26 @@ static void oyl_go_emit(const unsigned char *ev, size_t len, int indent, oyl_go_
             break;
         }
         case OYL_GO_ALIAS:   st = oyl_emit_alias(e, oyl_go_read_str(&at)); break;
+        case OYL_GO_STREAM:     st = oyl_emit_stream_start(e); break;
+        case OYL_GO_STREAM_END: st = oyl_emit_stream_end(e); break;
+        case OYL_GO_EV_DOC:     st = oyl_emit_document_start(e, *at++ != 0); break;
+        case OYL_GO_EV_DOC_END: st = oyl_emit_document_end(e, *at++ != 0); break;
+        case OYL_GO_YAML: {
+            uint32_t major = oyl_go_read_u32(&at), minor = oyl_go_read_u32(&at);
+            st = major > INT_MAX || minor > INT_MAX ? OYL_ERR_EMIT : oyl_emit_yaml_directive(e, (int)major, (int)minor);
+            break;
+        }
+        case OYL_GO_TAG: {
+            oyl_str handle = oyl_go_read_str(&at);
+            st = oyl_emit_tag_directive(e, handle, oyl_go_read_str(&at));
+            break;
+        }
         default:             st = OYL_ERR_INPUT; break;
         }
+        // a document's directives are part of its start
+        if (st == OYL_OK && op != OYL_GO_YAML && op != OYL_GO_TAG) r->event++;
     }
-    if (st == OYL_OK) st = oyl_emit_stream_end(e);
+    if (st == OYL_OK && !given) st = oyl_emit_stream_end(e);
     if (st == OYL_OK) {
         oyl_str out = oyl_emitter_output(e);
         r->out = malloc(out.len ? out.len : 1);
@@ -251,7 +285,7 @@ func marshal(in any, indent int) ([]byte, error) {
 	}
 	e.buf = append(e.buf, C.OYL_GO_DOC_END)
 	var r C.oyl_go_emitted
-	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), C.int(indent), &r)
+	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), C.int(indent), 0, &r)
 	if r.status != C.OYL_OK {
 		return nil, &Error{Msg: C.GoString(&r.msg[0])}
 	}
@@ -286,7 +320,7 @@ func nodeText(n *Node, dialect Dialect) (unsafe.Pointer, int, []*Node, error) {
 	}
 	e.buf = append(e.buf, C.OYL_GO_DOC_END)
 	var r C.oyl_go_emitted
-	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), 2, &r)
+	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&e.buf[0])), C.size_t(len(e.buf)), 2, 0, &r)
 	if r.status != C.OYL_OK {
 		return nil, 0, nil, &Error{Msg: C.GoString(&r.msg[0])}
 	}
@@ -744,4 +778,160 @@ func toFloat(v reflect.Value) float64 {
 		return float64(v.Uint())
 	}
 	return v.Float()
+}
+
+// ── Events ──────────────────────────────────────────────────
+
+// Emitter writes YAML from events (see EventKind), given in the order a
+// Parser reads them: StreamStartEvent, the documents, StreamEndEvent.
+// What it writes reads back as the same events, but for their places and
+// where a style can't keep the text. A plain scalar is written plain
+// where that reads back as the same text, else double-quoted, as is one
+// tagged !!str that would read as a number, bool or null untagged; a
+// single-quoted one with line breaks or characters to escape is
+// double-quoted; a literal or folded one is written literal (a folded
+// value is already folded) where a literal block holds it exactly, else
+// double-quoted. Tags are written as given, a document's Directives
+// before it, and "---" where YAML needs one though Implicit.
+//
+// The YAML goes to w at StreamEndEvent. Events out of order (two roots, a
+// mapping ended after a key, an end that doesn't match its start), and
+// anchors, aliases or directives YAML can't hold, are an error then,
+// naming the event.
+type Emitter struct {
+	w      io.Writer
+	indent int
+	enc    encoder
+	kinds  []byte // of the events given
+	err    error
+}
+
+// NewEmitter returns an Emitter writing to w, in block style with a
+// 2-space indent.
+func NewEmitter(w io.Writer) *Emitter {
+	return &Emitter{w: w, indent: 2}
+}
+
+// SetIndent sets the spaces per indentation level, 1 to 10 (default 2).
+func (e *Emitter) SetIndent(spaces int) {
+	e.indent = max(1, min(spaces, 10))
+}
+
+// Emit gives the next event, writing the stream at StreamEndEvent. After
+// an error, or the stream's end, it returns an error.
+func (e *Emitter) Emit(ev Event) error {
+	if e.err != nil {
+		return e.err
+	}
+	b := &e.enc
+	switch ev.Kind {
+	case StreamStartEvent:
+		b.buf = append(b.buf, C.OYL_GO_STREAM)
+	case StreamEndEvent:
+		b.buf = append(b.buf, C.OYL_GO_STREAM_END)
+	case DocumentStartEvent:
+		if d := ev.Directives; d != nil {
+			if d.Version != "" {
+				major, minor, ok := yamlVersion(d.Version)
+				if !ok {
+					return e.fail(&Error{Msg: fmt.Sprintf("event %d (%v): %%YAML %q isn't a version", len(e.kinds)+1, ev.Kind, d.Version)})
+				}
+				b.buf = append(b.buf, C.OYL_GO_YAML)
+				b.buf = binary.NativeEndian.AppendUint32(b.buf, major)
+				b.buf = binary.NativeEndian.AppendUint32(b.buf, minor)
+			}
+			for _, t := range d.Tags {
+				b.buf = append(b.buf, C.OYL_GO_TAG)
+				b.str(t.Handle)
+				b.str(t.Prefix)
+			}
+		}
+		b.buf = append(b.buf, C.OYL_GO_EV_DOC, flag(ev.Implicit))
+	case DocumentEndEvent:
+		b.buf = append(b.buf, C.OYL_GO_EV_DOC_END, flag(ev.Implicit))
+	case MappingStartEvent, SequenceStartEvent:
+		op := byte(C.OYL_GO_NODE_MAP)
+		if ev.Kind == SequenceStartEvent {
+			op = C.OYL_GO_NODE_SEQ
+		}
+		b.buf = append(b.buf, op, 8|flag(ev.Style&FlowStyle != 0)) // 8: the tag as given
+		b.str(ev.Anchor)
+		b.str(longTag(ev.Tag))
+	case MappingEndEvent:
+		b.buf = append(b.buf, C.OYL_GO_MAP_END)
+	case SequenceEndEvent:
+		b.buf = append(b.buf, C.OYL_GO_SEQ_END)
+	case ScalarEvent:
+		b.buf = append(b.buf, C.OYL_GO_NODE_SCALAR, 8|scalarFlag(ev.Style))
+		b.str(ev.Anchor)
+		b.str(longTag(ev.Tag))
+		b.str(ev.Value)
+	case AliasEvent:
+		b.buf = append(b.buf, C.OYL_GO_ALIAS)
+		b.str(ev.Value)
+	default:
+		return e.fail(&Error{Msg: fmt.Sprintf("event %d: unknown kind %d", len(e.kinds)+1, int(ev.Kind))})
+	}
+	e.kinds = append(e.kinds, byte(ev.Kind))
+	if ev.Kind == StreamEndEvent {
+		return e.write()
+	}
+	return nil
+}
+
+// write writes the stream to w.
+func (e *Emitter) write() error {
+	var r C.oyl_go_emitted
+	buf := e.enc.buf
+	C.oyl_go_emit((*C.uchar)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), C.int(e.indent), 1, &r)
+	e.enc.buf = nil
+	if r.status != C.OYL_OK {
+		i := min(int(r.event), len(e.kinds)-1)
+		return e.fail(&Error{Msg: fmt.Sprintf("event %d (%v): %s", i+1, EventKind(e.kinds[i]), C.GoString(&r.msg[0]))})
+	}
+	defer C.free(unsafe.Pointer(r.out))
+	if _, err := e.w.Write(unsafe.Slice((*byte)(unsafe.Pointer(r.out)), r.len)); err != nil {
+		return e.fail(err)
+	}
+	e.err = &Error{Msg: "the stream has ended"}
+	return nil
+}
+
+func (e *Emitter) fail(err error) error {
+	e.err = err
+	e.enc.buf = nil
+	return err
+}
+
+func flag(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// scalarFlag is a scalar's style as oyl_go_node_scalar takes it.
+func scalarFlag(s Style) byte {
+	switch {
+	case s&DoubleQuotedStyle != 0:
+		return 2
+	case s&SingleQuotedStyle != 0:
+		return 1
+	case s&LiteralStyle != 0:
+		return 3
+	case s&FoldedStyle != 0:
+		return 4
+	}
+	return 0
+}
+
+// yamlVersion reads a %YAML version, major.minor.
+func yamlVersion(v string) (uint32, uint32, bool) {
+	a, b, ok := strings.Cut(v, ".")
+	if !ok {
+		return 0, 0, false
+	}
+	major, err1 := strconv.ParseUint(a, 10, 31)
+	minor, err2 := strconv.ParseUint(b, 10, 31)
+	return uint32(major), uint32(minor), err1 == nil && err2 == nil
 }

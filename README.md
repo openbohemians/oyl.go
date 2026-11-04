@@ -2,8 +2,9 @@
 
 Go bindings for [Oyl](https://github.com/openbohemians/oyl), the optimized
 YAML library: decoding YAML into Go values and writing them as YAML, with
-go-yaml's API, and YAML to JSON the way Kubernetes reads it. Four to
-seven times as fast as go-yaml and sigs.k8s.io/yaml on real manifests.
+go-yaml's API (its Nodes too), YAML read and written as events, and YAML
+to JSON the way Kubernetes reads it. Three to seven times as fast as
+go-yaml and sigs.k8s.io/yaml on real manifests.
 
 ```go
 import "github.com/openbohemians/oyl.go"
@@ -128,6 +129,47 @@ fails); invalid UTF-8 is written as it is (v3 makes it `!!binary`); and
 `Marshal` writes a tag v3 drops when the node wouldn't read back without
 it (`!!int "12"`).
 
+## Events
+
+A `Parser` reads a stream as events, one at a time, and an `Emitter`
+writes events as YAML. go-yaml has no such API; these are Oyl's, as its
+Rust and Crystal libraries have them:
+
+```go
+p := oyl.NewParser(r)
+for {
+    ev, err := p.Next()
+    if err == io.EOF {
+        break
+    } else if err != nil {
+        return err
+    }
+    if ev.Kind == oyl.ScalarEvent {
+        fmt.Println(ev.Start.Line, ev.Value)
+    }
+}
+```
+
+- The events are `StreamStartEvent`, each document's
+  `DocumentStartEvent`, its nodes and `DocumentEndEvent`, then
+  `StreamEndEvent`. A node is a `ScalarEvent`, an `AliasEvent`, or a
+  mapping or sequence: its start event, what it holds (a mapping's keys
+  and values alternating), and its end event.
+- An event is the stream as written: a `Tag` only where one is written
+  (short, as nodes have it: `!!int`, `!foo`), aliases as aliases, merge
+  keys as keys, each scalar's `Style`, and where it starts and ends (byte
+  offset, line, and column in characters, as for nodes). A document's
+  start carries its `%YAML` and `%TAG` `Directives`, and `Parser.Dialect`
+  names the dialect reading it.
+- An `Emitter` writes what reads back as the same events, but for their
+  places and some styles: a folded scalar is written literal (its text is
+  already folded), and a scalar is double-quoted where its style can't
+  keep its text, as is a `!!str` that would read as a number or bool
+  untagged. It writes to its `io.Writer` at `StreamEndEvent`, and events
+  out of order are an error then, naming the event. Checked on the 866
+  Kubernetes documents of "Same output, checked" below: their events,
+  written and read back, are the same in all three dialects.
+
 ## YAML to JSON
 
 `oyl.YAMLToJSON` and `oyl.YAMLToJSONStrict` give byte for byte the JSON of
@@ -203,16 +245,23 @@ YAML to JSON:
 
 Small documents spend more of their time on the fixed cost of a call.
 
-Decoding into interface values, and writing those values back, against
-go-yaml v3 (`go.yaml.in/yaml/v3`) and sigs.k8s.io/yaml (go-yaml v2, then
-`encoding/json`). Speeds count the bytes of YAML read, for writing too:
+Decoding into interface values and into Nodes, and writing values back,
+against go-yaml v3 (`go.yaml.in/yaml/v3`) and sigs.k8s.io/yaml (go-yaml
+v2, then `encoding/json`). Speeds count the bytes of YAML read, for
+writing too:
 
 | Input | oyl | go-yaml v3 | sigs.k8s.io/yaml |
 |---|---|---|---|
 | decode, the 866 Kubernetes documents | 207 MB/s | 45 MB/s (4.6x) | 37 MB/s (5.6x) |
 | decode, the synthetic CRD | 73 MB/s | 12.9 MB/s (5.7x) | 12.2 MB/s (6.0x) |
+| decode into a Node, the 866 Kubernetes documents | 194 MB/s | 55 MB/s (3.5x) | |
+| decode into a Node, the synthetic CRD | 89 MB/s | 19 MB/s (4.7x) | |
 | encode, the 866 Kubernetes documents | 176 MB/s | 28 MB/s (6.3x) | |
 | encode, the synthetic CRD | 58 MB/s | 10.4 MB/s (5.6x) | 7.2 MB/s (8.1x) |
+
+Events have no counterpart in go-yaml: a `Parser` reads the 866
+documents at 308 MB/s and the CRD at 165 MB/s, and an `Emitter` writes
+their events at 387 and 148 MB/s.
 
 (Intel Core Ultra 7 155H, one core, Go 1.27.)
 

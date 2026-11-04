@@ -27,5 +27,7 @@ jobs:
         run: go test -run '^$' -fuzz FuzzRoundTrip -fuzztime 60s -parallel 1 .
       - name: Fuzz Nodes for a minute
         run: go test -run '^$' -fuzz FuzzNode -fuzztime 60s -parallel 1 .
+      - name: Fuzz events for a minute
+        run: go test -run '^$' -fuzz FuzzEvents -fuzztime 60s -parallel 1 .
       - name: Benchmarks run
         run: go test -run '^$' -bench . -benchtime 1x .

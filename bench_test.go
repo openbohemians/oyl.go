@@ -1,7 +1,9 @@
 package oyl
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -137,3 +139,66 @@ func BenchmarkEncodeSigsBig(b *testing.B) {
 }
 func BenchmarkEncodeOylDir(b *testing.B) { benchmarkEncode(b, dirDocuments(b), Marshal) }
 func BenchmarkEncodeV3Dir(b *testing.B)  { benchmarkEncode(b, dirDocuments(b), yamlv3.Marshal) }
+
+// Events, as a Parser reads them and an Emitter writes them; and Nodes,
+// against go-yaml v3's.
+
+func oylEvents(in []byte) ([]byte, error) {
+	p := NewParser(bytes.NewReader(in))
+	for {
+		if _, err := p.Next(); err != nil {
+			if err == io.EOF {
+				return nil, nil
+			}
+			return nil, err
+		}
+	}
+}
+
+func BenchmarkEventsOylBig(b *testing.B)       { benchmark(b, [][]byte{bigDocument()}, oylEvents) }
+func BenchmarkEventsOylManifests(b *testing.B) { benchmark(b, testdataDocuments(b), oylEvents) }
+func BenchmarkEventsOylDir(b *testing.B)       { benchmark(b, dirDocuments(b), oylEvents) }
+
+func benchmarkEmit(b *testing.B, docs [][]byte) {
+	var streams [][]Event
+	var kept [][]byte
+	for _, d := range docs {
+		if evs, err := readEvents(d, YAML12); err == nil {
+			streams = append(streams, evs)
+			kept = append(kept, d)
+		}
+	}
+	i := 0
+	benchmark(b, kept, func([]byte) ([]byte, error) {
+		e := NewEmitter(io.Discard)
+		evs := streams[i%len(streams)]
+		i++
+		for _, ev := range evs {
+			if err := e.Emit(ev); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	})
+}
+
+func BenchmarkEmitOylBig(b *testing.B)       { benchmarkEmit(b, [][]byte{bigDocument()}) }
+func BenchmarkEmitOylManifests(b *testing.B) { benchmarkEmit(b, testdataDocuments(b)) }
+
+func oylNode(in []byte) ([]byte, error) {
+	var n Node
+	return nil, Unmarshal(in, &n)
+}
+
+func v3Node(in []byte) ([]byte, error) {
+	var n yamlv3.Node
+	return nil, yamlv3.Unmarshal(in, &n)
+}
+
+func BenchmarkNodeOylBig(b *testing.B)       { benchmark(b, [][]byte{bigDocument()}, oylNode) }
+func BenchmarkNodeV3Big(b *testing.B)        { benchmark(b, [][]byte{bigDocument()}, v3Node) }
+func BenchmarkNodeOylManifests(b *testing.B) { benchmark(b, testdataDocuments(b), oylNode) }
+func BenchmarkNodeV3Manifests(b *testing.B)  { benchmark(b, testdataDocuments(b), v3Node) }
+func BenchmarkEmitOylDir(b *testing.B)       { benchmarkEmit(b, dirDocuments(b)) }
+func BenchmarkNodeOylDir(b *testing.B)       { benchmark(b, dirDocuments(b), oylNode) }
+func BenchmarkNodeV3Dir(b *testing.B)        { benchmark(b, dirDocuments(b), v3Node) }

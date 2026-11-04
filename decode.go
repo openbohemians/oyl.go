@@ -241,20 +241,36 @@ static size_t oyl_go_empty_value(const oyl_go_doc *d, uint32_t i, oyl_mark *key)
 // tag (0 if a tag is written on it, or it's an alias).
 static void oyl_go_node_info(oyl_go_doc *d, uint32_t from, uint32_t count, int marks, uint32_t *out) {
     size_t cls = SIZE_MAX, coff = 0, cchars = 0;   // the line last counted: its start, how far, the characters
+    oyl_mark last = { 0, 0, 0 };                   // the last node's mark, to count on from
     for (uint32_t k = 0; k < count; k++, out += 3) {
         uint32_t i = from + k;
         const oyl_node *n = &d->nodes[i];
         out[0] = out[1] = out[2] = 0;
         if (marks) {
             oyl_mark key, m;
-            size_t after = oyl_go_empty_value(d, i, &key);
+            size_t after = oyl_go_empty_value(d, i, &key), off = d->base + n->start;
             if (after) {   // count lines from the key
                 m = key;
                 for (size_t j = key.offset; j < after; j++) m.line += oyl_go_break(d, j);
                 m.offset = after;
                 m.col = after - oyl_go_line_start(d, after) + 1;
+            } else if (last.line && last.offset <= off && off <= d->len) {
+                // on from the node before, as oyl_node_mark counts from
+                // its own marks, which are 64 nodes apart
+                m = last;
+                for (size_t j = last.offset; j < off; j++) {
+                    char c = d->input[j];
+                    if (c == '\n' || (c == '\r' && (j + 1 >= d->len || d->input[j + 1] != '\n'))) {
+                        m.line++;
+                        m.col = 1;
+                    } else if (c != '\r') {
+                        m.col++;
+                    }
+                }
+                m.offset = off;
+                last = m;
             } else {
-                m = oyl_node_mark(d->tree, i);
+                last = m = oyl_node_mark(d->tree, i);
             }
             if (m.line > 0 && m.col > 0 && m.col - 1 <= m.offset && m.offset <= d->len) {
                 size_t off = m.offset, ls = off - (m.col - 1), chars;

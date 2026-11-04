@@ -152,3 +152,42 @@ func sameData(a, b any) bool {
 	}
 	return reflect.DeepEqual(a, b)
 }
+
+// Whatever the input, a Parser reads events or an error, and never
+// crashes; an Emitter writes the events as YAML that reads back as them,
+// but for their places and the styles it changes, in the same dialect.
+func FuzzEvents(f *testing.F) {
+	paths, _ := filepath.Glob("testdata/*.yaml")
+	for _, p := range paths {
+		if in, err := os.ReadFile(p); err == nil {
+			f.Add(in, uint8(0))
+		}
+	}
+	for _, in := range nodeInputs {
+		f.Add([]byte(in), uint8(2))
+	}
+	f.Add([]byte("%TAG !e! tag:e.com,2000:\n--- !e!x [a]\n...\n%YAML 1.1\n---\n'b'\n"), uint8(1))
+	f.Fuzz(func(t *testing.T, in []byte, dialect uint8) {
+		d := Dialect(dialect % 3)
+		evs, err := readEvents(in, d)
+		if err != nil {
+			return
+		}
+		out, err := writeEvents(evs)
+		if err != nil {
+			t.Fatalf("%q read by %v, an Emitter can't write its events: %v", in, d, err)
+		}
+		back, err := readEvents(out, d)
+		if err != nil {
+			t.Fatalf("%q read by %v, written as %q, which it can't read: %v", in, d, out, err)
+		}
+		if len(back) != len(evs) {
+			t.Fatalf("%q read by %v, written as %q: %d events, then %d", in, d, out, len(evs), len(back))
+		}
+		for i := range evs {
+			if diff := eventDiff(evs[i], back[i]); diff != "" {
+				t.Fatalf("%q read by %v, written as %q: event %d: %s", in, d, out, i, diff)
+			}
+		}
+	})
+}
