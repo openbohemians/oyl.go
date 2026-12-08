@@ -85,6 +85,10 @@ const (
 	// FixIndent is a quoted scalar's or flow collection's line not indented
 	// past its block, indented.
 	FixIndent
+	// FixBreak is NEL, LS or PS: a line break to PyYAML and go-yaml v2
+	// (libyaml), a character to YAML 1.2. Reported, and the scalar holding
+	// one left.
+	FixBreak
 )
 
 // A Fix is a change Upgrade made, or a difference it found and left.

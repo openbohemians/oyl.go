@@ -57,3 +57,16 @@ func TestUpgradeError(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestUpgradeLineBreakCharacter(t *testing.T) {
+	// NEL is a line break to PyYAML and a character to YAML 1.2: no
+	// spelling reads alike in both, so it's reported and the file left
+	in := "a: \"m\u0085n\"\n"
+	out, fixes, err := Upgrade([]byte(in), WithDialect(YAML11))
+	if err != nil || string(out) != in {
+		t.Fatalf("got %q, %v", out, err)
+	}
+	if len(fixes) != 1 || fixes[0].Kind != FixBreak || fixes[0].Fixed {
+		t.Fatalf("fixes %+v", fixes)
+	}
+}
