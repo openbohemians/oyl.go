@@ -3,6 +3,8 @@ package oyl
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -36,6 +38,9 @@ func FuzzRoundTrip(f *testing.F) {
 			f.Add(in, uint8(0))
 		}
 	}
+	// keys equal to Python's ==, one key to YAML11 (Oyl 1.5.0)
+	f.Add([]byte("true: null\n1: null\n"), uint8(0))
+	f.Add([]byte("9.0: null\n9: null\n"), uint8(0))
 	f.Fuzz(func(t *testing.T, in []byte, dialect uint8) {
 		d := Dialect(dialect % 3)
 		var v any
@@ -47,6 +52,9 @@ func FuzzRoundTrip(f *testing.F) {
 			t.Fatalf("%q read by %v as %#v, which Marshal can't write: %v", in, d, v, err)
 		}
 		for _, d := range []Dialect{YAML12, YAML11, GoYAML2} {
+			if d == YAML11 && pyKeysCollide(v) {
+				continue // two keys one to PyYAML, so to YAML11
+			}
 			var back any
 			if err := Unmarshal(out, &back, WithDialect(d)); err != nil {
 				t.Fatalf("%#v wrote %q, which %v can't read: %v", v, out, d, err)
@@ -105,6 +113,70 @@ func FuzzNode(f *testing.F) {
 
 // sameData is reflect.DeepEqual, but NaN equals NaN and times compare as
 // instants.
+// pyKeysCollide reports whether a mapping in v has two keys that Python's ==
+// takes for one: bools, ints and floats compare as numbers (true, 1 and 1.0),
+// timestamps by their instant. PyYAML reads such a mapping as one key, and
+// so does YAML11 since Oyl 1.5.0.
+func pyKeysCollide(v any) bool {
+	switch v := v.(type) {
+	case []any:
+		for _, x := range v {
+			if pyKeysCollide(x) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, x := range v {
+			if pyKeysCollide(x) {
+				return true
+			}
+		}
+	case map[any]any:
+		seen := map[string]bool{}
+		for k, x := range v {
+			if pyKeysCollide(k) || pyKeysCollide(x) {
+				return true
+			}
+			var id string
+			if r := pyNumber(k); r != nil {
+				id = "n" + r.RatString()
+			} else if tm, ok := k.(time.Time); ok {
+				id = "t" + tm.UTC().Format(time.RFC3339Nano)
+			} else {
+				continue
+			}
+			if seen[id] {
+				return true
+			}
+			seen[id] = true
+		}
+	}
+	return false
+}
+
+// pyNumber is k's value as Python compares numbers, or nil if k isn't one.
+func pyNumber(k any) *big.Rat {
+	switch k := k.(type) {
+	case bool:
+		if k {
+			return big.NewRat(1, 1)
+		}
+		return new(big.Rat)
+	case int:
+		return new(big.Rat).SetInt64(int64(k))
+	case int64:
+		return new(big.Rat).SetInt64(k)
+	case uint64:
+		return new(big.Rat).SetUint64(k)
+	case float64:
+		if math.IsNaN(k) || math.IsInf(k, 0) {
+			return nil
+		}
+		return new(big.Rat).SetFloat64(k)
+	}
+	return nil
+}
+
 func sameData(a, b any) bool {
 	switch a := a.(type) {
 	case float64:
